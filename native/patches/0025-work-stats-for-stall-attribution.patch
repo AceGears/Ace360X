@@ -1,0 +1,185 @@
+diff --git a/src/xenia/base/ace_work_stats.h b/src/xenia/base/ace_work_stats.h
+new file mode 100644
+index 0000000..59ff120
+--- /dev/null
++++ b/src/xenia/base/ace_work_stats.h
+@@ -0,0 +1,84 @@
++// Ace360X (patch 0025): counters for work that can stall a frame the first
++// time something is seen - guest code translation (JIT), shader translation
++// and graphics pipeline creation - so on-device stalls can be attributed by
++// measurement. Header-only; all members are atomics updated with relaxed
++// ordering (these are statistics, not synchronization).
++#ifndef XENIA_BASE_ACE_WORK_STATS_H_
++#define XENIA_BASE_ACE_WORK_STATS_H_
++
++#include <atomic>
++#include <chrono>
++#include <cstdint>
++
++namespace xe {
++namespace ace {
++
++struct WorkStats {
++  // Guest functions translated to host code, and the time that took (any
++  // thread).
++  std::atomic<uint64_t> jit_functions{0};
++  std::atomic<uint64_t> jit_micros{0};
++  // Guest shaders translated to SPIR-V and turned into shader modules (any
++  // thread).
++  std::atomic<uint64_t> shaders{0};
++  std::atomic<uint64_t> shader_micros{0};
++  // Pipelines created on the GPU command thread while a draw waits: real
++  // ones in synchronous mode, placeholders in asynchronous mode.
++  std::atomic<uint64_t> draw_thread_pipelines{0};
++  std::atomic<uint64_t> draw_thread_pipeline_micros{0};
++  // Asynchronous mode: a placeholder (draws transparent black) stands in
++  // until the real pipeline is ready. "Stuck" = the real one failed, so the
++  // placeholder stays for good.
++  std::atomic<uint64_t> placeholders_created{0};
++  std::atomic<uint64_t> placeholders_replaced{0};
++  std::atomic<uint64_t> placeholders_stuck{0};
++};
++
++inline WorkStats g_work_stats;
++
++// Adds one to `count` and the scope's duration to `micros`.
++class ScopedWork {
++ public:
++  ScopedWork(std::atomic<uint64_t>& count, std::atomic<uint64_t>& micros)
++      : count_(count),
++        micros_(micros),
++        start_(std::chrono::steady_clock::now()) {}
++  ~ScopedWork() {
++    count_.fetch_add(1, std::memory_order_relaxed);
++    micros_.fetch_add(
++        uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
++                     std::chrono::steady_clock::now() - start_)
++                     .count()),
++        std::memory_order_relaxed);
++  }
++  ScopedWork(const ScopedWork&) = delete;
++  ScopedWork& operator=(const ScopedWork&) = delete;
++
++ private:
++  std::atomic<uint64_t>& count_;
++  std::atomic<uint64_t>& micros_;
++  std::chrono::steady_clock::time_point start_;
++};
++
++constexpr size_t kWorkSampleFields = 9;
++
++// Writes the values gathered since the previous call, in the order of the
++// members of WorkStats, and resets them.
++inline void DrainWorkStats(uint64_t out[kWorkSampleFields]) {
++  WorkStats& s = g_work_stats;
++  std::atomic<uint64_t>* fields[kWorkSampleFields] = {
++      &s.jit_functions,         &s.jit_micros,
++      &s.shaders,               &s.shader_micros,
++      &s.draw_thread_pipelines, &s.draw_thread_pipeline_micros,
++      &s.placeholders_created,  &s.placeholders_replaced,
++      &s.placeholders_stuck,
++  };
++  for (size_t i = 0; i < kWorkSampleFields; ++i) {
++    out[i] = fields[i]->exchange(0, std::memory_order_relaxed);
++  }
++}
++
++}  // namespace ace
++}  // namespace xe
++
++#endif  // XENIA_BASE_ACE_WORK_STATS_H_
+diff --git a/src/xenia/cpu/processor.cc b/src/xenia/cpu/processor.cc
+index e69ba4f..7cf5e18 100644
+--- a/src/xenia/cpu/processor.cc
++++ b/src/xenia/cpu/processor.cc
+@@ -9,6 +9,8 @@
+ 
+ #include "xenia/cpu/processor.h"
+ 
++#include "xenia/base/ace_work_stats.h"
++
+ #include "xenia/base/assert.h"
+ #include "xenia/base/atomic.h"
+ #include "xenia/base/byte_order.h"
+@@ -343,6 +345,8 @@ bool Processor::DemandFunction(Function* function) {
+   if (symbol_status == Symbol::Status::kNew) {
+     // Symbol is undefined, so define now.
+     assert_true(function->is_guest());
++    xe::ace::ScopedWork ace_work(xe::ace::g_work_stats.jit_functions,
++                                 xe::ace::g_work_stats.jit_micros);
+     if (!frontend_->DefineFunction(static_cast<GuestFunction*>(function),
+                                    debug_info_flags_)) {
+       function->set_status(Symbol::Status::kFailed);
+diff --git a/src/xenia/gpu/vulkan/vulkan_pipeline_cache.cc b/src/xenia/gpu/vulkan/vulkan_pipeline_cache.cc
+index f090f9d..a2fb261 100644
+--- a/src/xenia/gpu/vulkan/vulkan_pipeline_cache.cc
++++ b/src/xenia/gpu/vulkan/vulkan_pipeline_cache.cc
+@@ -9,6 +9,8 @@
+ 
+ #include "xenia/gpu/vulkan/vulkan_pipeline_cache.h"
+ 
++#include "xenia/base/ace_work_stats.h"
++
+ #include <cstdint>
+ #include <cstring>
+ #include <set>
+@@ -845,7 +847,17 @@ bool VulkanPipelineCache::ConfigurePipeline(
+     placeholder_args.tessellation_control_shader = tessellation_control_shader;
+     placeholder_args.render_pass = render_pass;
+ 
+-    if (EnsurePipelineCreatedWithPlaceholder(placeholder_args)) {
++    bool ace_placeholder_created;
++    {
++      xe::ace::ScopedWork ace_work(
++          xe::ace::g_work_stats.draw_thread_pipelines,
++          xe::ace::g_work_stats.draw_thread_pipeline_micros);
++      ace_placeholder_created =
++          EnsurePipelineCreatedWithPlaceholder(placeholder_args);
++    }
++    if (ace_placeholder_created) {
++      xe::ace::g_work_stats.placeholders_created.fetch_add(
++          1, std::memory_order_relaxed);
+       // Queue real pipeline creation in background.
+       // Calculate priority based on whether shader writes to visible RTs.
+       uint8_t priority = 0;
+@@ -894,6 +906,9 @@ bool VulkanPipelineCache::ConfigurePipeline(
+     creation_arguments.tessellation_control_shader =
+         tessellation_control_shader;
+     creation_arguments.render_pass = render_pass;
++    xe::ace::ScopedWork ace_work(
++        xe::ace::g_work_stats.draw_thread_pipelines,
++        xe::ace::g_work_stats.draw_thread_pipeline_micros);
+     if (!EnsurePipelineCreated(creation_arguments)) {
+       return false;
+     }
+@@ -990,6 +1005,9 @@ void VulkanPipelineCache::CreationThread() {
+       ++creation_threads_busy_;
+     }
+ 
++    const bool ace_had_placeholder =
++        creation_arguments.pipeline->second.is_placeholder.load(
++            std::memory_order_acquire);
+     if (!EnsureShadersTranslated(creation_arguments.vertex_shader,
+                                  creation_arguments.pixel_shader)) {
+       XELOGE("Failed to translate shaders for pipeline creation");
+@@ -1005,6 +1023,11 @@ void VulkanPipelineCache::CreationThread() {
+           "(may cause visual artifacts)");
+       creation_arguments.pipeline->second.is_placeholder.store(
+           false, std::memory_order_release);
++      xe::ace::g_work_stats.placeholders_stuck.fetch_add(
++          1, std::memory_order_relaxed);
++    } else if (ace_had_placeholder) {
++      xe::ace::g_work_stats.placeholders_replaced.fetch_add(
++          1, std::memory_order_relaxed);
+     }
+ 
+     {
+@@ -1035,6 +1058,8 @@ bool VulkanPipelineCache::TranslateAnalyzedShader(
+     SpirvShaderTranslator& translator,
+     VulkanShader::VulkanTranslation& translation) {
+   VulkanShader& shader = static_cast<VulkanShader&>(translation.shader());
++  xe::ace::ScopedWork ace_work(xe::ace::g_work_stats.shaders,
++                               xe::ace::g_work_stats.shader_micros);
+ 
+   // Perform translation.
+   // If this fails the shader will be marked as invalid and ignored later.

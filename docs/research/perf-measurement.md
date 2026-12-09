@@ -24,3 +24,35 @@ deviation. Per 1 s sample: average and maximum input delivery time.
   host timer, so guest time does not visibly slow down; a title's target frame rate is not
   known to the emulator. Reporting a percentage would be a guess.
 - Choreographer/display-side pacing and end-to-end latency (needs external measurement).
+
+## Stall attribution (patch 0025) — Implemented (unverified on device)
+First device readings showed single frames of 400–600 ms after loading
+(`docs/reports/perf/2026-11-23-first-readings.md`). Candidates, from reading upstream:
+- **Guest code translation**: `Processor::DemandFunction` → `frontend_->DefineFunction`
+  compiles a guest function the first time it runs (`cpu/processor.cc`).
+- **Shader translation**: `VulkanPipelineCache::TranslateAnalyzedShader`.
+- **Pipeline creation on the draw path**: `VulkanPipelineCache::ConfigurePipeline`. With
+  `async_shader_compilation` (upstream default: on) the draw gets a *placeholder* pipeline
+  whose pixel shader writes transparent black (`gpu/shaders/placeholder.ps.glsl`) and the
+  real one is built on a creation thread; if the real one fails, upstream keeps the
+  placeholder "permanently" (`CreationThread`, warning "placeholder will remain in use").
+
+Patch 0025 counts and times each of these; the session summary reports totals and compares
+the seconds that contained a stall (a frame ≥ 100 ms) with the others. Limits: code
+translation is summed over all guest threads, and a 1 s sample can't prove a cause — it
+shows what coincides with stalls.
+
+### Second hypothesis for the black surfaces in 55530825
+Black character parts could be placeholders that were never replaced (failed or still
+queued), rather than the "Invalid upload range" rejections. The summary's placeholder
+counts and the per-game Experimental option "Wait for shaders"
+(`async_shader_compilation=false`) test this. **Untested.**
+
+### Known gap: driver pipeline cache is not persisted
+Upstream loads a `VkPipelineCache` file in `InitializeShaderStorage` but only writes it in
+`ShutdownShaderStorage`, and `EmulatorApp::OnDestroy` ends the process with
+`std::quick_exit`, so the file is never written (on any platform, as far as the code
+shows). Shader and pipeline *descriptions* are stored incrementally and replayed at the
+next start. Saving the driver cache is an optimisation and waits for before/after numbers
+(CLAUDE.md §7).
+

@@ -16,6 +16,7 @@
 #include "core_selftest.h"
 #include "trace_replay.h"
 #include "saf_tree_provider.h"
+#include "xenia/base/ace_work_stats.h"
 #include "xenia/gpu/ace_frame_stats.h"
 #endif
 
@@ -193,13 +194,17 @@ Java_com_acegears_ace360x_core_NativeBridge_nativeGetPadVibration(JNIEnv* /*env*
 
 // Performance sample since the previous call, as a long[]:
 // [0] input changes read by the game, [1] total delivery time (us), [2] longest
-// delivery (us), [3] controller reads by the game, [4..] intervals between
-// finished game frames (us), oldest first. Null if the core isn't in this build.
+// delivery (us), [3] controller reads by the game, [4..12] the nine values of
+// xe::ace::WorkStats in member order (code translation, shader translation,
+// pipelines created while a draw waits, placeholders created/replaced/stuck),
+// [13..] intervals between finished game frames (us), oldest first.
+// Null if the core isn't in this build. Kotlin side: emu/PerfStats.kt.
 extern "C" JNIEXPORT jlongArray JNICALL
 Java_com_acegears_ace360x_core_NativeBridge_nativeDrainPerf(JNIEnv* env, jobject /*thiz*/) {
 #if ACE_WITH_XENIA
   try {
-    constexpr size_t kHeader = 4;
+    constexpr size_t kInputFields = 4;
+    constexpr size_t kHeader = kInputFields + xe::ace::kWorkSampleFields;
     uint32_t intervals[xe::gpu::ace::FrameStats::kCapacity];
     size_t count = xe::gpu::ace::g_frame_stats.Drain(intervals, xe::gpu::ace::FrameStats::kCapacity);
     ace360x::host::InputStats input = ace360x::host::DrainInputStats();
@@ -208,6 +213,11 @@ Java_com_acegears_ace360x_core_NativeBridge_nativeDrainPerf(JNIEnv* env, jobject
     values[1] = static_cast<jlong>(input.delivery_sum_us);
     values[2] = static_cast<jlong>(input.delivery_max_us);
     values[3] = static_cast<jlong>(input.guest_polls);
+    uint64_t work[xe::ace::kWorkSampleFields];
+    xe::ace::DrainWorkStats(work);
+    for (size_t i = 0; i < xe::ace::kWorkSampleFields; ++i) {
+      values[kInputFields + i] = static_cast<jlong>(work[i]);
+    }
     for (size_t i = 0; i < count; ++i) values[kHeader + i] = static_cast<jlong>(intervals[i]);
     jlongArray result = env->NewLongArray(static_cast<jsize>(kHeader + count));
     if (!result) return nullptr;

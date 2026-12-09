@@ -31,6 +31,7 @@ itself in this table, and be offered upstream where it makes sense.
 | 0022-vulkan-dump-translated-shaders | `dump_shaders` now also writes translated SPIR-V on the Vulkan backend (the D3D12 backend already did); used to find 0021. |
 | 0023-frame-interval-recorder | Adds header-only `xenia/gpu/ace_frame_stats.h` and one call in the swap packet handler recording the time between guest swaps. Read by our JNI (`nativeDrainPerf`) for the in-game performance readout; see `docs/research/perf-measurement.md`. |
 | 0024-rate-limit-invalid-upload-log | The "Invalid upload range" error in the Vulkan shared memory is logged for the first 8 rejections and then every 4096th, with a running count. One title produced ~2,800 of these lines in under a second, hiding everything else in the diagnostics log. Behaviour is otherwise unchanged. |
+| 0025-work-stats-for-stall-attribution | Adds header-only `xenia/base/ace_work_stats.h` (atomic counters and a scoped timer) and hooks in `cpu/processor.cc` (guest function translation), `VulkanPipelineCache::TranslateAnalyzedShader`, the pipeline creation on the draw path, and the creation thread (placeholder replaced / stuck). Measurement only; no behaviour change. Read by `nativeDrainPerf` for the session summary; see `docs/research/perf-measurement.md`. |
 
 To regenerate a patch (each is relative to the tree with all earlier patches applied): edit files in `native/xenia-upstream`, run
 `git -C native/xenia-upstream diff -- <files> > native/patches/NNNN-name.patch`, then

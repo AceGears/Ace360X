@@ -25,6 +25,12 @@ data class EmulatorSettings(
      * draw. Experimental, per game only (CLAUDE.md §8); never stored as a global setting.
      */
     val allowUnmappedGpuReads: Boolean = false,
+    /**
+     * Turns upstream's async_shader_compilation off: a draw waits for its real pipeline
+     * instead of using a stand-in that draws black until the real one is ready (and for
+     * good if it fails). Trades black flashes for pauses. Experimental, per game only.
+     */
+    val waitForShaders: Boolean = false,
     /** Show measured FPS and input delivery time over the game (our overlay, no cvar). */
     val showPerfStats: Boolean = false,
     val touchOpacity: Float = 0.75f,
@@ -87,6 +93,7 @@ data class EmulatorSettings(
         "mute" to mute,
         "vsync" to guestVsync,
         "gpu_allow_invalid_upload_range" to allowUnmappedGpuReads,
+        "async_shader_compilation" to !waitForShaders,
     )
 
     companion object {

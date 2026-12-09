@@ -72,6 +72,18 @@ fun GameSettingsDialog(
                     listOf(true to "On", false to "Off"),
                 ) { o = o.copy(guestVsync = it) }
                 Choice(
+                    "Wait for shaders (Experimental)", "Off", o.waitForShaders,
+                    listOf(false to "Off", true to "On"),
+                ) { o = o.copy(waitForShaders = it) }
+                if (o.waitForShaders == true) {
+                    Text(
+                        "Experimental: the game pauses briefly while a new effect is prepared, instead of " +
+                            "drawing it black until it is ready. Try this if parts of a game stay black.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+                Choice(
                     "Missing graphics fix (Experimental)", "Off", o.allowUnmappedGpuReads,
                     listOf(false to "Off", true to "On"),
                 ) { o = o.copy(allowUnmappedGpuReads = it) }

@@ -265,3 +265,16 @@
   5–35 ms; stalls of 400–600 ms after loading; tester reports quick heating.
   Added a per-session summary to diagnostics (not yet run on device). Not done: any heat
   mitigation — none is justified by measurements yet.
+
+## Session 2026-12-09 — stall attribution and a second black-surface hypothesis
+- No new device data since 2026-11-23. Read upstream to find what can stall a frame and what
+  can draw black: guest code translation, shader translation, pipeline creation, and
+  placeholder pipelines (transparent black) that upstream keeps if the real one fails.
+- Added patch 0025 (counters and timers, no behaviour change), the extended performance
+  sample, stall attribution and placeholder counts in the session summary, and the per-game
+  Experimental option "Wait for shaders".
+- Checked here: patched core builds for Linux x86-64; both reference replays give the same
+  values as before (57,819 and 44,576 of 60,433); Kotlin statistics tests run locally (6/6).
+- **Not tested**: anything on the phone. Both black-surface hypotheses and the cause of the
+  stalls remain unverified. Found and documented: upstream never writes its driver pipeline
+  cache file (CLAUDE.md §4 corrected to say so).

@@ -35,8 +35,52 @@ data class PerfSummary(
     }
 }
 
+/**
+ * One sample from NativeBridge.drainPerf(), covering about a second. The array layout is
+ * defined in native/host/jni_bridge.cpp (nativeDrainPerf): four input values, the nine
+ * work counters of xe::ace::WorkStats, then the frame intervals.
+ */
+class PerfSample private constructor(private val raw: LongArray) {
+    val inputChanges: Long get() = raw[0]
+    val inputMicros: Long get() = raw[1]
+    val inputMaxMicros: Long get() = raw[2]
+    val controllerReads: Long get() = raw[3]
+
+    /** Guest code translated to host code for the first time (all threads together). */
+    val jitFunctions: Long get() = raw[4]
+    val jitMicros: Long get() = raw[5]
+    val shaders: Long get() = raw[6]
+    val shaderMicros: Long get() = raw[7]
+
+    /** Graphics pipelines created while a draw call waited for them. */
+    val drawThreadPipelines: Long get() = raw[8]
+    val drawThreadPipelineMicros: Long get() = raw[9]
+
+    /** Stand-ins that draw black until the real pipeline is ready; "stuck" ones never are. */
+    val placeholdersCreated: Long get() = raw[10]
+    val placeholdersReplaced: Long get() = raw[11]
+    val placeholdersStuck: Long get() = raw[12]
+
+    /** Time between consecutive frames the game finished, in microseconds, oldest first. */
+    val frameIntervals: List<Long> get() = raw.asList().subList(HEADER, raw.size).filter { it > 0 }
+
+    companion object {
+        const val INPUT_FIELDS = 4
+        const val WORK_FIELDS = 9
+        const val HEADER = INPUT_FIELDS + WORK_FIELDS
+
+        /** Null when [raw] is not a complete sample (older or newer native code). */
+        fun parse(raw: LongArray): PerfSample? = if (raw.size >= HEADER) PerfSample(raw) else null
+
+        /** Builds the raw form; for tests. */
+        fun raw(input: LongArray = LongArray(INPUT_FIELDS), work: LongArray = LongArray(WORK_FIELDS), vararg intervals: Long): LongArray {
+            require(input.size == INPUT_FIELDS && work.size == WORK_FIELDS)
+            return input + work + intervals
+        }
+    }
+}
+
 object PerfStats {
-    private const val HEADER = 4
 
     /** Keeps the most recent [WINDOW] frame intervals so the 1 % low has enough samples. */
     const val WINDOW = 600
@@ -46,13 +90,14 @@ object PerfStats {
      * @param history frame intervals (µs) kept from earlier samples; updated in place
      */
     fun summarize(raw: LongArray, history: ArrayDeque<Long>): PerfSummary {
-        if (raw.size < HEADER) return PerfSummary(0, null, null, null, null, null, null)
-        for (i in HEADER until raw.size) if (raw[i] > 0) history.addLast(raw[i])
+        val sample = PerfSample.parse(raw) ?: return PerfSummary(0, null, null, null, null, null, null)
+        val intervals = sample.frameIntervals
+        history.addAll(intervals)
         while (history.size > WINDOW) history.removeFirst()
 
-        val delivered = raw[0]
-        val inputAvg = if (delivered > 0) raw[1].toDouble() / delivered / 1000.0 else null
-        val inputMax = if (delivered > 0) raw[2] / 1000.0 else null
+        val delivered = sample.inputChanges
+        val inputAvg = if (delivered > 0) sample.inputMicros.toDouble() / delivered / 1000.0 else null
+        val inputMax = if (delivered > 0) sample.inputMaxMicros / 1000.0 else null
 
         if (history.isEmpty()) return PerfSummary(0, null, null, null, inputAvg, inputMax, null)
         val totalUs = history.sum().toDouble()
@@ -60,8 +105,8 @@ object PerfStats {
         val variance = history.sumOf { (it - meanUs) * (it - meanUs) } / history.size
         val slowestCount = maxOf(1, history.size / 100)
         val slowestMeanUs = history.sortedDescending().take(slowestCount).average()
-        val newFrames = raw.size - HEADER
-        val newUs = (HEADER until raw.size).sumOf { raw[it] }.toDouble()
+        val newFrames = intervals.size
+        val newUs = intervals.sum().toDouble()
         return PerfSummary(
             frames = history.size,
             avgFps = 1_000_000.0 / meanUs,
@@ -69,7 +114,7 @@ object PerfStats {
             frameTimeStdevMs = sqrt(variance) / 1000.0,
             inputAvgMs = inputAvg,
             inputMaxMs = inputMax,
-            pollsPerSecond = if (newFrames > 0 && newUs > 0) raw[3] * 1_000_000.0 / newUs else null,
+            pollsPerSecond = if (newFrames > 0 && newUs > 0) sample.controllerReads * 1_000_000.0 / newUs else null,
         )
     }
 }
@@ -92,6 +137,12 @@ class PerfSession(private val title: String) {
     private var firstWarmAtSecond = -1
     private var headroomMax = Float.NaN
 
+    // First-time work (see PerfSample), in total and split by whether the second had a stall.
+    private val work = LongArray(PerfSample.WORK_FIELDS)
+    private var stallSeconds = 0
+    private val stallSecondMicros = LongArray(3)
+    private val calmSecondMicros = LongArray(3)
+
     /**
      * @param raw a sample from NativeBridge.drainPerf()
      * @param thermalStatus PowerManager.THERMAL_STATUS_* at this moment
@@ -99,18 +150,30 @@ class PerfSession(private val title: String) {
      */
     fun add(raw: LongArray, thermalStatus: Int, headroom: Float) {
         seconds++
-        if (raw.size >= HEADER) {
-            inputChanges += raw[0]
-            inputMicros += raw[1]
-            inputMaxMicros = maxOf(inputMaxMicros, raw[2])
-            for (i in HEADER until raw.size) {
-                val us = raw[i]
-                if (us <= 0) continue
+        PerfSample.parse(raw)?.let { s ->
+            inputChanges += s.inputChanges
+            inputMicros += s.inputMicros
+            inputMaxMicros = maxOf(inputMaxMicros, s.inputMaxMicros)
+            var stalled = false
+            for (us in s.frameIntervals) {
                 frames++
                 frameMicros += us
-                if (us >= HITCH_MICROS) hitches++
+                if (us >= HITCH_MICROS) {
+                    hitches++
+                    stalled = true
+                }
                 worstFrameMicros = maxOf(worstFrameMicros, us)
             }
+            val values = longArrayOf(
+                s.jitFunctions, s.jitMicros, s.shaders, s.shaderMicros, s.drawThreadPipelines,
+                s.drawThreadPipelineMicros, s.placeholdersCreated, s.placeholdersReplaced, s.placeholdersStuck,
+            )
+            for (i in values.indices) work[i] += values[i]
+            val bucket = if (stalled) stallSecondMicros else calmSecondMicros
+            bucket[0] += s.jitMicros
+            bucket[1] += s.shaderMicros
+            bucket[2] += s.drawThreadPipelineMicros
+            if (stalled) stallSeconds++
         }
         hottestStatus = maxOf(hottestStatus, thermalStatus)
         if (thermalStatus >= ThermalMessages.PowerManager_THERMAL_STATUS_MODERATE) {
@@ -146,11 +209,27 @@ class PerfSession(private val title: String) {
                 "$secondsWarm s" + if (firstWarmAtSecond >= 0) ", first after $firstWarmAtSecond s" else "",
         )
         if (!headroomMax.isNaN()) appendLine("Highest thermal headroom reading: %.2f (1.00 = throttling starts)".format(headroomMax))
+        appendLine(
+            "First-time work in total: game code translated ${work[0]} functions in ${ms(work[1])} ms; shaders " +
+                "${work[2]} in ${ms(work[3])} ms; pipelines made while a draw waited ${work[4]} in ${ms(work[5])} ms",
+        )
+        // What was going on in the seconds that had a stall, compared with the rest. Code
+        // translation is summed over all game threads, so it can exceed 1000 ms per second.
+        val calmSeconds = seconds - stallSeconds
+        fun perSecond(bucket: LongArray, n: Int) =
+            if (n > 0) "code %d, shaders %d, pipelines %d".format(bucket[0] / 1000 / n, bucket[1] / 1000 / n, bucket[2] / 1000 / n) else "none"
+        appendLine("Per second in the $stallSeconds seconds with a stall (ms): ${perSecond(stallSecondMicros, stallSeconds)}")
+        appendLine("Per second in the $calmSeconds other seconds (ms): ${perSecond(calmSecondMicros, calmSeconds)}")
+        val waiting = work[6] - work[7] - work[8]
+        appendLine(
+            "Stand-in shaders (draw black until the real one is ready): ${work[6]} used, ${work[7]} replaced, " +
+                "${work[8]} failed for good, $waiting still waiting at the end",
+        )
     }
 
-    companion object {
-        private const val HEADER = 4
+    private fun ms(micros: Long) = micros / 1000
 
+    companion object {
         /** A frame this long is felt as a stall. */
         const val HITCH_MICROS = 100_000L
     }

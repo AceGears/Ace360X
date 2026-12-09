@@ -160,7 +160,7 @@ class GameOverridesTest {
 
 class PerfStatsTest {
     private fun raw(delivered: Long, sumUs: Long, maxUs: Long, polls: Long, vararg intervals: Long) =
-        longArrayOf(delivered, sumUs, maxUs, polls, *intervals)
+        com.acegears.ace360x.emu.PerfSample.raw(longArrayOf(delivered, sumUs, maxUs, polls), intervals = intervals)
 
     @org.junit.Test
     fun steadyThirtyFps() {
@@ -269,9 +269,18 @@ class PerfSessionTest {
     fun totalsStallsInputAndHeat() {
         val s = com.acegears.ace360x.emu.PerfSession("Test game")
         // Second 1: 29 frames at 30 FPS and one 500 ms stall; two inputs, 10 ms and 30 ms.
-        s.add(longArrayOf(2, 40_000, 30_000, 60, *LongArray(29) { 33_333L }, 500_000L), thermalStatus = 0, headroom = Float.NaN)
+        // During the stall second: 300 ms of code translation, 40 ms of shaders, 120 ms of
+        // pipelines on the draw thread; 5 stand-ins used, 3 replaced, 1 failed.
+        val busy = longArrayOf(50, 300_000, 4, 40_000, 5, 120_000, 5, 3, 1)
+        s.add(
+            sample(longArrayOf(2, 40_000, 30_000, 60), busy, *LongArray(29) { 33_333L }, 500_000L),
+            thermalStatus = 0, headroom = Float.NaN,
+        )
         // Seconds 2-3: steady, phone warm from second 2, headroom known.
-        repeat(2) { s.add(longArrayOf(0, 0, 0, 30, *LongArray(30) { 33_333L }), thermalStatus = 2, headroom = 0.93f) }
+        val quiet = longArrayOf(2, 10_000, 0, 0, 0, 0, 0, 0, 0)
+        repeat(2) {
+            s.add(sample(longArrayOf(0, 0, 0, 30), quiet, *LongArray(30) { 33_333L }), thermalStatus = 2, headroom = 0.93f)
+        }
         val frames = 90
         val micros = 29 * 33_333L + 500_000L + 60 * 33_333L
         org.junit.Assert.assertEquals(frames * 1_000_000.0 / micros, s.averageFps!!, 0.001)
@@ -283,16 +292,49 @@ class PerfSessionTest {
         org.junit.Assert.assertTrue(r, r.contains("highest Android thermal status 2"))
         org.junit.Assert.assertTrue(r, r.contains("warm or hotter for 2 s, first after 2 s"))
         org.junit.Assert.assertTrue(r, r.contains("0.93"))
+        org.junit.Assert.assertTrue(r, r.contains("game code translated 54 functions in 320 ms; shaders 4 in 40 ms"))
+        org.junit.Assert.assertTrue(r, r.contains("pipelines made while a draw waited 5 in 120 ms"))
+        org.junit.Assert.assertTrue(r, r.contains("in the 1 seconds with a stall (ms): code 300, shaders 40, pipelines 120"))
+        org.junit.Assert.assertTrue(r, r.contains("in the 2 other seconds (ms): code 10, shaders 0, pipelines 0"))
+        org.junit.Assert.assertTrue(r, r.contains("5 used, 3 replaced, 1 failed for good, 1 still waiting at the end"))
+    }
+
+    private fun sample(input: LongArray, work: LongArray, vararg intervals: Long) =
+        com.acegears.ace360x.emu.PerfSample.raw(input, work, *intervals)
+
+    @org.junit.Test
+    fun incompleteSamplesAreIgnoredNotMisread() {
+        // A sample from native code with the older, shorter layout must not be read as frames.
+        org.junit.Assert.assertNull(com.acegears.ace360x.emu.PerfSample.parse(longArrayOf(0, 0, 0, 0, 33_333, 33_333)))
+        val s = com.acegears.ace360x.emu.PerfSession("Old")
+        s.add(longArrayOf(0, 0, 0, 0, 33_333, 33_333), thermalStatus = 0, headroom = Float.NaN)
+        org.junit.Assert.assertNull(s.averageFps)
     }
 
     @org.junit.Test
     fun emptySessionSaysSo() {
         val s = com.acegears.ace360x.emu.PerfSession("Nothing")
-        s.add(longArrayOf(0, 0, 0, 0), thermalStatus = 0, headroom = Float.NaN)
+        s.add(com.acegears.ace360x.emu.PerfSample.raw(), thermalStatus = 0, headroom = Float.NaN)
         org.junit.Assert.assertNull(s.averageFps)
         val r = s.report()
         org.junit.Assert.assertTrue(r, r.contains("none finished by the game"))
         org.junit.Assert.assertTrue(r, r.contains("no input was read"))
         org.junit.Assert.assertFalse(r, r.contains("headroom"))
+    }
+}
+
+class WaitForShadersTest {
+    @org.junit.Test
+    fun asyncByDefaultAndOffOnlyPerGame() {
+        val global = EmulatorSettings()
+        org.junit.Assert.assertEquals(true, global.toCvars()["async_shader_compilation"])
+        val on = com.acegears.ace360x.settings.GameOverrides(waitForShaders = true)
+        org.junit.Assert.assertEquals(false, on.applyTo(global).toCvars()["async_shader_compilation"])
+        org.junit.Assert.assertEquals(
+            false,
+            com.acegears.ace360x.settings.GameOverrides().applyTo(global.copy(waitForShaders = true)).waitForShaders,
+        )
+        org.junit.Assert.assertEquals(on, com.acegears.ace360x.settings.GameOverrides.parse(on.serialize()))
+        org.junit.Assert.assertFalse(on.isEmpty)
     }
 }

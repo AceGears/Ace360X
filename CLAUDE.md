@@ -60,8 +60,9 @@ docs/               feasibility, architecture, ADRs, reports
 - **Kotlin**: official style, ktlint/detekt, coroutines + Flow, no `GlobalScope`, no `!!` in prod.
 - **JNI**: every entry point catches all C++ exceptions and converts to a Kotlin error;
   local refs released; no JNIEnv caching across threads; strings validated as UTF-8.
-- **Vulkan**: validation layers on in debug builds; every feature gated by queried capability;
-  pipeline cache persisted per driver version.
+- **Vulkan**: validation layer bundled in debug builds but not switched on for games (it
+  was used once, through the on-phone replay, and reported nothing); every feature gated by queried capability; pipeline cache persisted per driver
+  version (**not met yet**: upstream never writes it, see `docs/research/perf-measurement.md`).
 - **Shaders**: SPIR-V generated from upstream translator; our own UI shaders are AGSL/GLSL with
   a fallback path for devices lacking RuntimeShader (API < 33).
 
@@ -201,7 +202,7 @@ interface changes in `docs/adr/`, and **no agent marks another's work verified w
 
 ---
 
-## Current status (2026-11-23) — details in `docs/PROGRESS.md`
+## Current status (2026-12-09) — details in `docs/PROGRESS.md`
 - Complete: —
 - Implemented (unverified on device): Phase 2 app; Phase 3 in progress — Xenia Canary core
   (incl. a64 JIT, Vulkan GPU, kernel, VFS, FFmpeg XMA) compiles for arm64-v8a in CI with 4
@@ -247,6 +248,10 @@ interface changes in `docs/adr/`, and **no agent marks another's work verified w
   in menus/fights with stalls of 400–600 ms after loading, 59 FPS in one settled scene;
   input → game 5–35 ms, so the reported input lag is not in our input path). Emulation
   speed % is not measured. No sustained (15/30/60 min) test exists.
+- Implemented (unverified on device): stall attribution (patch 0025: time in guest code
+  translation, shader translation and pipeline creation, placeholder counts) in the session
+  summary; per-game Experimental option "Wait for shaders" to test whether the black
+  surfaces in 55530825 are unreplaced placeholder pipelines.
 - Tester reports the phone gets hot quickly. Implemented (unverified on device): per-session
   summary in the diagnostics report (duration, FPS, stalls, input delivery, thermal status
   and headroom) to measure this. ADPF hints and the §11 response ladder are not implemented.
