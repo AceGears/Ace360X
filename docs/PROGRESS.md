@@ -278,3 +278,46 @@
 - **Not tested**: anything on the phone. Both black-surface hypotheses and the cause of the
   stalls remain unverified. Found and documented: upstream never writes its driver pipeline
   cache file (CLAUDE.md §4 corrected to say so).
+
+## Session 2026-12-27 — black surfaces in 55530825: uploads rejected by page state (patch 0026)
+- Tester sent two screenshots, no diagnostics report: dojo with one character's body black,
+  title screen with the foreground buildings black and the trees without leaves. Readout in
+  the screenshots: dojo 38.4 FPS (1 % low 3.0, ±55.8 ms), input→game 12 ms (max 17); title
+  26.4 FPS (1 % low 2.0, ±64.9 ms). Build and per-game options in use are **not known**, so
+  neither black-surface test from 2026-12-09 can be scored from this.
+- Re-read the evidence already in hand (`docs/research/gpu-memory-uploads.md`): the 2,807
+  "Invalid upload range" lines of 2026-11-23 are 22 ranges rejected again every frame; the
+  menu capture replayed on the same phone draws the buildings that live play draws black;
+  the replayer differs from live play in that nothing is rejected. That favours the
+  rejections over stand-in pipelines as the cause. Not confirmed on the device.
+- Patch 0026: a second, read-only host view of guest physical memory that guest protection
+  never touches; the Vulkan shared memory uploads through it instead of rejecting ranges
+  whose pages the guest's tables mark inaccessible, and logs those pages' state. cvar
+  `ace_gpu_read_inaccessible_pages` (default true; false = upstream).
+- Removed the per-game option "Missing graphics fix" (`gpu_allow_invalid_upload_range`): the
+  default now covers it, without reading through a view the guest can make unreadable.
+  Old saved files that carry its key still load (JVM test `RemovedGpuReadOptionTest`).
+- Checked here (Linux x86-64, clang 20, Mesa lavapipe; local-only edit to the trace player
+  that leaves guest physical memory unallocated, so every upload comes from "inaccessible"
+  pages; not part of any patch):
+
+  | Capture | Memory | Behaviour | Result |
+  |---|---|---|---|
+  | 55530825 menu (a) | allocated | patched | 57,819 of 60,433; image A (reference, as before) |
+  | 55530825 menu (a) | unallocated | upstream (`=false`) | uploads rejected, draws fail ("Failed to request index buffer", "Failed in backend"), swap texture fails to load, **no image** |
+  | 55530825 menu (a) | unallocated | patched | image **byte-identical** to A |
+  | 55530825 menu (b) | allocated / unallocated | patched | 57,883; images byte-identical to each other |
+  | 555307E5 fight | allocated / unallocated | patched | 44,576 (as before); images byte-identical to each other |
+
+  In the unallocated runs the "guest memory sample" figure is lower or zero although the
+  image is right: upstream skips the CPU readback of a resolve when its destination is not
+  writable in the guest's tables (`vulkan_command_processor.cc`, "Skip all the GPU readback
+  work if the destination memory isn't writable"). The image file comes from the host
+  texture, so it is the valid comparison there.
+  Shaders for this local build were compiled with the distro's glslang and spirv-opt
+  (without `--canonicalize-ids`, which that spirv-opt lacks), not the pinned SDK.
+- **Not tested**: anything on the phone; the case where the guest has protected pages (as
+  opposed to never allocating them) — it rests on a host mapping keeping its own protection,
+  which no test here exercises; Kotlin changes were not compiled locally (CI does).
+- Known limit, unchanged by this patch: pages the guest's tables mark inaccessible get no
+  write watch, so data rewritten in place after its first upload would go stale.

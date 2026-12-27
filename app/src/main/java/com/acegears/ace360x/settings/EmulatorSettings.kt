@@ -20,12 +20,6 @@ data class EmulatorSettings(
      */
     val guestVsync: Boolean = true,
     /**
-     * gpu_allow_invalid_upload_range (upstream cvar): let the game's graphics data be read
-     * from memory pages Xenia's bookkeeping marks as not readable, instead of skipping the
-     * draw. Experimental, per game only (CLAUDE.md §8); never stored as a global setting.
-     */
-    val allowUnmappedGpuReads: Boolean = false,
-    /**
      * Turns upstream's async_shader_compilation off: a draw waits for its real pipeline
      * instead of using a stand-in that draws black until the real one is ready (and for
      * good if it fails). Trades black flashes for pauses. Experimental, per game only.
@@ -92,7 +86,6 @@ data class EmulatorSettings(
         "present_letterbox" to keepAspectRatio,
         "mute" to mute,
         "vsync" to guestVsync,
-        "gpu_allow_invalid_upload_range" to allowUnmappedGpuReads,
         "async_shader_compilation" to !waitForShaders,
     )
 

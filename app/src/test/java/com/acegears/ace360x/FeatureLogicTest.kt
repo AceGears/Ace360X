@@ -199,21 +199,18 @@ class PerfStatsTest {
     }
 }
 
-class UnmappedGpuReadsTest {
+class RemovedGpuReadOptionTest {
+    /**
+     * "Missing graphics fix" (gpu_allow_invalid_upload_range) was removed when patch 0026
+     * made the emulator read such memory by default. Files saved by older builds still
+     * carry its key; it must be ignored without dropping the other overrides.
+     */
     @org.junit.Test
-    fun offByDefaultAndOnlyPerGame() {
-        val global = EmulatorSettings()
-        org.junit.Assert.assertEquals(false, global.toCvars()["gpu_allow_invalid_upload_range"])
-        val on = com.acegears.ace360x.settings.GameOverrides(allowUnmappedGpuReads = true)
-        org.junit.Assert.assertEquals(true, on.applyTo(global).toCvars()["gpu_allow_invalid_upload_range"])
-        // A global value can't leak in: without the override it is always off.
-        org.junit.Assert.assertEquals(
-            false,
-            com.acegears.ace360x.settings.GameOverrides().applyTo(global.copy(allowUnmappedGpuReads = true))
-                .allowUnmappedGpuReads,
-        )
-        val parsed = com.acegears.ace360x.settings.GameOverrides.parse(on.serialize())
-        org.junit.Assert.assertEquals(on, parsed)
+    fun oldKeyIsIgnoredAndCvarIsNotSent() {
+        org.junit.Assert.assertFalse(EmulatorSettings().toCvars().containsKey("gpu_allow_invalid_upload_range"))
+        val parsed = com.acegears.ace360x.settings.GameOverrides.parse("v1\ngpuunmapped=true\nwaitshaders=true\n")
+        org.junit.Assert.assertEquals(com.acegears.ace360x.settings.GameOverrides(waitForShaders = true), parsed)
+        org.junit.Assert.assertFalse(parsed.serialize().contains("gpuunmapped"))
     }
 }
 

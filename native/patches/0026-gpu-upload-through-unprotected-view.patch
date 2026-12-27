@@ -1,0 +1,199 @@
+diff --git a/src/xenia/gpu/vulkan/vulkan_shared_memory.cc b/src/xenia/gpu/vulkan/vulkan_shared_memory.cc
+index cd50dde..6060f1a 100644
+--- a/src/xenia/gpu/vulkan/vulkan_shared_memory.cc
++++ b/src/xenia/gpu/vulkan/vulkan_shared_memory.cc
+@@ -21,6 +21,15 @@
+ 
+ DECLARE_bool(gpu_allow_invalid_upload_range);
+ 
++// Ace360X (patch 0026).
++DEFINE_bool(
++    ace_gpu_read_inaccessible_pages, true,
++    "Upload guest memory to the GPU through a read-only host view that guest "
++    "page protection does not affect, so pages the guest released or made "
++    "inaccessible to its own CPU code are still read, as the console's GPU "
++    "reads RAM. false = upstream behaviour: such uploads are rejected.",
++    "GPU");
++
+ DEFINE_bool(vulkan_sparse_shared_memory, true,
+             "Enable sparse binding for shared memory emulation. Disabling it "
+             "increases video memory usage - a 512 MB buffer is created - but "
+@@ -410,6 +419,17 @@ bool VulkanSharedMemory::UploadRanges(
+     trace_writer_.WriteMemoryRead(upload_range_start << page_size_log2(),
+                                   upload_range_length << page_size_log2());
+ 
++    // Ace360X (patch 0026): the console's GPU reads RAM by physical address
++    // and is not subject to the protection of the CPU's pages. Read through
++    // the view of physical memory that guest protection never touches, so an
++    // upload from pages the guest released or protected neither faults nor has
++    // to be rejected. Without that view (or with the cvar off) this is
++    // upstream's behaviour.
++    const uint8_t* upload_source_base =
++        cvars::ace_gpu_read_inaccessible_pages
++            ? memory().physical_readonly_membase()
++            : nullptr;
++
+     if (upload_range_length > 0 && !cvars::gpu_allow_invalid_upload_range) {
+       const uint32_t range_start_addr = upload_range_start << page_size_log2();
+       const uint32_t upload_range_last_page =
+@@ -429,14 +449,50 @@ bool VulkanSharedMemory::UploadRanges(
+         // second; logging each one floods the log and costs frame time.
+         static uint64_t invalid_upload_count = 0;
+         ++invalid_upload_count;
+-        if (invalid_upload_count <= 8 || !(invalid_upload_count & 0xFFF)) {
+-          XELOGE(
+-              "Vulkan shared memory: Invalid upload range {:08X} length {:08X} "
+-              "(pages; rejected upload #{}, further ones logged every 4096)",
+-              upload_range_start, upload_range_length, invalid_upload_count);
++        const bool log_this =
++            invalid_upload_count <= 32 || !(invalid_upload_count & 0xFFF);
++        if (upload_source_base) {
++          if (log_this) {
++            // What the guest's page tables say about the two pages checked,
++            // to tell released memory from protected memory.
++            auto describe_page = [this](uint32_t address) {
++              HeapAllocationInfo info = {};
++              memory().GetPhysicalHeap()->QueryRegionInfo(address, &info);
++              // The same physical page as seen through the three guest
++              // views of physical memory (64 KB, 16 MB and 4 KB pages).
++              const uint32_t in_a = 0xA0000000u + address;
++              const uint32_t in_c = 0xC0000000u + address;
++              const int access_e =
++                  address >= 0x1000
++                      ? int(memory().QueryRangeAccess(
++                            0xE0000000u + address - 0x1000, 1))
++                      : -1;
++              return fmt::format(
++                  "state {:X} protect {:X} allocation {:08X}+{:X}, guest "
++                  "views A/C/E access {}/{}/{}",
++                  info.state, info.protect, info.allocation_base,
++                  info.allocation_size,
++                  int(memory().QueryRangeAccess(in_a, 1)),
++                  int(memory().QueryRangeAccess(in_c, 1)), access_e);
++            };
++            XELOGW(
++                "Vulkan shared memory: uploading range {:08X} length {:08X} "
++                "(pages) that guest CPU code cannot access (#{}); first page: "
++                "{}; last page: {}",
++                upload_range_start, upload_range_length, invalid_upload_count,
++                describe_page(range_start_addr), describe_page(range_end_addr));
++          }
++        } else {
++          if (log_this) {
++            XELOGE(
++                "Vulkan shared memory: Invalid upload range {:08X} length "
++                "{:08X} (pages; rejected upload #{}, further ones logged "
++                "every 4096)",
++                upload_range_start, upload_range_length, invalid_upload_count);
++          }
++          successful = false;
++          break;
+         }
+-        successful = false;
+-        break;
+       }
+     }
+ 
+@@ -455,17 +511,22 @@ bool VulkanSharedMemory::UploadRanges(
+       MakeRangeValid(upload_range_start << page_size_log2(),
+                      uint32_t(upload_buffer_size), false);
+ 
++      const uint32_t upload_source_address = upload_range_start
++                                             << page_size_log2();
++      const uint8_t* upload_source =
++          upload_source_base
++              ? upload_source_base + upload_source_address
++              : memory().TranslatePhysical<const uint8_t*>(
++                    upload_source_address);
++
+       if (upload_buffer_size < (1ULL << 32) && upload_buffer_size > 8192) {
+         memory::vastcpy(
+             upload_buffer_mapping,
+-            memory().TranslatePhysical(upload_range_start << page_size_log2()),
++            const_cast<uint8_t*>(upload_source),
+             static_cast<uint32_t>(upload_buffer_size));
+         swcache::WriteFence();
+       } else {
+-        std::memcpy(
+-            upload_buffer_mapping,
+-            memory().TranslatePhysical(upload_range_start << page_size_log2()),
+-            upload_buffer_size);
++        std::memcpy(upload_buffer_mapping, upload_source, upload_buffer_size);
+       }
+       if (upload_buffer_previous != upload_buffer && !upload_regions_.empty()) {
+         assert_true(upload_buffer_previous != VK_NULL_HANDLE);
+diff --git a/src/xenia/memory.cc b/src/xenia/memory.cc
+index 5e2e645..9085cda 100644
+--- a/src/xenia/memory.cc
++++ b/src/xenia/memory.cc
+@@ -92,6 +92,9 @@ uint32_t get_page_count(uint32_t value, uint32_t page_size) {
+ 
+ static Memory* active_memory_ = nullptr;
+ 
++// Ace360X (patch 0026): length of the read-only view of physical memory.
++static constexpr size_t kPhysicalReadOnlyViewSize = 0x20000000;
++
+ void CrashDump() {
+   static std::atomic<int> in_crash_dump(0);
+   if (in_crash_dump.fetch_add(1)) {
+@@ -164,6 +167,11 @@ Memory::~Memory() {
+ 
+   // Unmap all views and close mapping.
+   if (mapping_ != xe::memory::kFileMappingHandleInvalid) {
++    if (physical_readonly_membase_) {
++      xe::memory::UnmapFileView(mapping_, physical_readonly_membase_,
++                                kPhysicalReadOnlyViewSize);
++      physical_readonly_membase_ = nullptr;
++    }
+     UnmapViews();
+     xe::memory::CloseFileMappingHandle(mapping_, file_name_);
+     mapping_base_ = nullptr;
+@@ -207,6 +215,20 @@ bool Memory::Initialize() {
+   virtual_membase_ = mapping_base_;
+   physical_membase_ = mapping_base_ + 0x100000000ull;
+ 
++  // Ace360X (patch 0026): a separate read-only view of physical memory at an
++  // address of the host's choosing. BaseHeap::Protect changes the host
++  // protection of the views above when the guest protects its pages; this
++  // view is never passed to it, so it stays readable whatever the guest does.
++  physical_readonly_membase_ =
++      reinterpret_cast<uint8_t*>(xe::memory::MapFileView(
++          mapping_, nullptr, kPhysicalReadOnlyViewSize,
++          xe::memory::PageAccess::kReadOnly, 0x100000000ull));
++  if (!physical_readonly_membase_) {
++    XELOGW(
++        "Memory: could not map the read-only view of physical memory; GPU "
++        "uploads from pages the guest made inaccessible will be skipped");
++  }
++
+   // Prepare virtual heaps.
+   heaps_.v00000000.Initialize(this, virtual_membase_, HeapType::kGuestVirtual,
+                               0x00000000, 0x40000000, 4096);
+diff --git a/src/xenia/memory.h b/src/xenia/memory.h
+index 6720ddd..0173210 100644
+--- a/src/xenia/memory.h
++++ b/src/xenia/memory.h
+@@ -463,6 +463,15 @@ class Memory {
+                                (guest_address & 0x1FFFFFFF));
+   }
+ 
++  // Ace360X (patch 0026): base of a second, read-only host view of all guest
++  // physical memory. Guest page protection and release never change the host
++  // protection of this view, so a read through it cannot fault. For emulated
++  // hardware that reads RAM without going through the CPU's page tables (the
++  // GPU). nullptr if the view could not be mapped.
++  inline const uint8_t* physical_readonly_membase() const {
++    return physical_readonly_membase_;
++  }
++
+   // Translates a host address to a guest virtual address.
+   // Note that the contents at the returned host address are big-endian.
+   uint32_t HostToGuestVirtual(const void* host_address) const;
+@@ -646,6 +655,7 @@ class Memory {
+   uint32_t system_allocation_granularity_ = 0;
+   uint8_t* virtual_membase_ = nullptr;
+   uint8_t* physical_membase_ = nullptr;
++  uint8_t* physical_readonly_membase_ = nullptr;
+ 
+   xe::memory::FileMappingHandle mapping_ =
+       xe::memory::kFileMappingHandleInvalid;

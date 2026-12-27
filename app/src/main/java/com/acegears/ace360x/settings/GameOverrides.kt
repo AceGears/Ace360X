@@ -18,8 +18,6 @@ data class GameOverrides(
     val keepAspectRatio: Boolean? = null,
     val mute: Boolean? = null,
     val guestVsync: Boolean? = null,
-    /** Experimental; see [EmulatorSettings.allowUnmappedGpuReads]. Global value is always off. */
-    val allowUnmappedGpuReads: Boolean? = null,
     /** Experimental; see [EmulatorSettings.waitForShaders]. Global value is always off. */
     val waitForShaders: Boolean? = null,
 ) {
@@ -32,7 +30,6 @@ data class GameOverrides(
         keepAspectRatio = keepAspectRatio ?: global.keepAspectRatio,
         mute = mute ?: global.mute,
         guestVsync = guestVsync ?: global.guestVsync,
-        allowUnmappedGpuReads = allowUnmappedGpuReads ?: false,
         waitForShaders = waitForShaders ?: false,
     )
 
@@ -45,7 +42,6 @@ data class GameOverrides(
         keepAspectRatio?.let { append("aspect=").append(it).append('\n') }
         mute?.let { append("mute=").append(it).append('\n') }
         guestVsync?.let { append("vsync=").append(it).append('\n') }
-        allowUnmappedGpuReads?.let { append("gpuunmapped=").append(it).append('\n') }
         waitForShaders?.let { append("waitshaders=").append(it).append('\n') }
     }
 
@@ -69,7 +65,6 @@ data class GameOverrides(
                 keepAspectRatio = kv["aspect"]?.toBooleanStrictOrNull(),
                 mute = kv["mute"]?.toBooleanStrictOrNull(),
                 guestVsync = kv["vsync"]?.toBooleanStrictOrNull(),
-                allowUnmappedGpuReads = kv["gpuunmapped"]?.toBooleanStrictOrNull(),
                 waitForShaders = kv["waitshaders"]?.toBooleanStrictOrNull(),
             )
         }
