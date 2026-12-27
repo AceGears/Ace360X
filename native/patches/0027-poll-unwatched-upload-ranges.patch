@@ -1,0 +1,422 @@
+diff --git a/src/xenia/gpu/shared_memory.cc b/src/xenia/gpu/shared_memory.cc
+index 3afb391..2c6869f 100644
+--- a/src/xenia/gpu/shared_memory.cc
++++ b/src/xenia/gpu/shared_memory.cc
+@@ -384,6 +384,8 @@ bool SharedMemory::RequestRange(uint32_t start, uint32_t length) {
+ 
+   SCOPE_profile_cpu_f("gpu");
+ 
++  AceBeforeRequestRange(start, length);
++
+   if (!EnsureHostGpuMemoryAllocated(start, length)) {
+     return false;
+   }
+diff --git a/src/xenia/gpu/shared_memory.h b/src/xenia/gpu/shared_memory.h
+index 2b56757..ae237ee 100644
+--- a/src/xenia/gpu/shared_memory.h
++++ b/src/xenia/gpu/shared_memory.h
+@@ -151,6 +151,11 @@ class SharedMemory {
+       const std::pair<uint32_t, uint32_t>* upload_page_ranges,
+       uint32_t num_upload_ranges) = 0;
+ 
++  // Ace360X (patch 0027): called at the start of every RequestRange, before
++  // the validity of the range is looked up, so an implementation can
++  // invalidate data it knows may be out of date without a memory watch.
++  virtual void AceBeforeRequestRange(uint32_t /*start*/, uint32_t /*length*/) {}
++
+   const std::vector<std::pair<uint32_t, uint32_t>>& trace_download_ranges() {
+     return trace_download_ranges_;
+   }
+diff --git a/src/xenia/gpu/vulkan/vulkan_command_processor.cc b/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+index d3adc47..9ecbdac 100644
+--- a/src/xenia/gpu/vulkan/vulkan_command_processor.cc
++++ b/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+@@ -136,6 +136,14 @@ void VulkanCommandProcessor::TracePlaybackWroteMemory(uint32_t base_ptr,
+   primitive_processor_->MemoryInvalidationCallback(base_ptr, length, true);
+ }
+ 
++void VulkanCommandProcessor::AceUnwatchedMemoryChanged(uint32_t base_ptr,
++                                                       uint32_t length) {
++  // Ace360X (patch 0027): what a memory watch would have done had one been
++  // armed on these pages.
++  shared_memory_->MemoryInvalidationCallback(base_ptr, length, true);
++  primitive_processor_->MemoryInvalidationCallback(base_ptr, length, true);
++}
++
+ void VulkanCommandProcessor::InitializeShaderStorage(
+     const std::filesystem::path& cache_root, uint32_t title_id, bool blocking,
+     std::function<void()> completion_callback) {
+@@ -1492,6 +1500,11 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
+   SCOPE_profile_cpu_f("gpu");
+   EndZPDFrame();
+ 
++  // Ace360X (patch 0027).
++  if (shared_memory_) {
++    shared_memory_->AceEndFrame();
++  }
++
+   ui::Presenter* presenter = graphics_system_->presenter();
+   if (!presenter) {
+     return;
+diff --git a/src/xenia/gpu/vulkan/vulkan_command_processor.h b/src/xenia/gpu/vulkan/vulkan_command_processor.h
+index 21ead0e..f8f25ef 100644
+--- a/src/xenia/gpu/vulkan/vulkan_command_processor.h
++++ b/src/xenia/gpu/vulkan/vulkan_command_processor.h
+@@ -147,6 +147,10 @@ class VulkanCommandProcessor final : public CommandProcessor {
+ 
+   void TracePlaybackWroteMemory(uint32_t base_ptr, uint32_t length) override;
+ 
++  // Ace360X (patch 0027): guest memory that no memory watch covers was found
++  // changed; drop everything derived from it.
++  void AceUnwatchedMemoryChanged(uint32_t base_ptr, uint32_t length);
++
+   void InitializeShaderStorage(
+       const std::filesystem::path& cache_root, uint32_t title_id, bool blocking,
+       std::function<void()> completion_callback = nullptr) override;
+diff --git a/src/xenia/gpu/vulkan/vulkan_shared_memory.cc b/src/xenia/gpu/vulkan/vulkan_shared_memory.cc
+index 6060f1a..0549781 100644
+--- a/src/xenia/gpu/vulkan/vulkan_shared_memory.cc
++++ b/src/xenia/gpu/vulkan/vulkan_shared_memory.cc
+@@ -9,12 +9,15 @@
+ 
+ #include "xenia/gpu/vulkan/vulkan_shared_memory.h"
+ 
++#include <algorithm>
++#include <chrono>
+ #include <cstring>
+ 
+ #include "xenia/base/assert.h"
+ #include "xenia/base/cvar.h"
+ #include "xenia/base/logging.h"
+ #include "xenia/base/math.h"
++#include "xenia/base/xxhash.h"
+ #include "xenia/gpu/vulkan/deferred_command_buffer.h"
+ #include "xenia/gpu/vulkan/vulkan_command_processor.h"
+ #include "xenia/ui/vulkan/vulkan_util.h"
+@@ -30,6 +33,21 @@ DEFINE_bool(
+     "reads RAM. false = upstream behaviour: such uploads are rejected.",
+     "GPU");
+ 
++// Ace360X (patch 0027).
++DEFINE_bool(
++    ace_gpu_poll_unwatched_ranges, true,
++    "Compare by hash, once per frame, the guest memory behind uploads that "
++    "came from pages the guest's page tables mark inaccessible (no memory "
++    "watch can be armed there), and re-upload what changed. false = such "
++    "ranges are uploaded once and never refreshed.",
++    "GPU");
++DEFINE_uint32(
++    ace_gpu_poll_unwatched_kb_per_frame, 2048,
++    "Upper bound, in KB per frame, for the hashing of unwatched ranges that "
++    "were not requested by a draw in the last frame. Ranges a draw requests "
++    "are always checked, once per frame.",
++    "GPU");
++
+ DEFINE_bool(vulkan_sparse_shared_memory, true,
+             "Enable sparse binding for shared memory emulation. Disabling it "
+             "increases video memory usage - a 512 MB buffer is created - but "
+@@ -225,6 +243,12 @@ void VulkanSharedMemory::Shutdown(bool from_destructor) {
+ void VulkanSharedMemory::ClearCache() {
+   SharedMemory::ClearCache();
+ 
++  // Everything is invalid now and will be recorded again when re-uploaded.
++  ace_unwatched_.clear();
++  ace_unwatched_page_min_ = UINT32_MAX;
++  ace_unwatched_page_end_ = 0;
++  ace_unwatched_cursor_ = 0;
++
+   upload_buffer_pool_->ClearCache();
+ }
+ 
+@@ -429,6 +453,11 @@ bool VulkanSharedMemory::UploadRanges(
+         cvars::ace_gpu_read_inaccessible_pages
+             ? memory().physical_readonly_membase()
+             : nullptr;
++    // Ace360X (patch 0027): the whole range, before the loop below consumes
++    // it, and whether it lies in pages that get no memory watch.
++    const uint32_t upload_range_first_page = upload_range_start;
++    const uint32_t upload_range_page_count = upload_range_length;
++    bool upload_range_unwatched = false;
+ 
+     if (upload_range_length > 0 && !cvars::gpu_allow_invalid_upload_range) {
+       const uint32_t range_start_addr = upload_range_start << page_size_log2();
+@@ -447,6 +476,7 @@ bool VulkanSharedMemory::UploadRanges(
+           end_access == xe::memory::PageAccess::kNoAccess) {
+         // Ace360X (patch 0024): some titles hit this thousands of times a
+         // second; logging each one floods the log and costs frame time.
++        upload_range_unwatched = upload_source_base != nullptr;
+         static uint64_t invalid_upload_count = 0;
+         ++invalid_upload_count;
+         const bool log_this =
+@@ -496,6 +526,22 @@ bool VulkanSharedMemory::UploadRanges(
+       }
+     }
+ 
++    // Ace360X (patch 0027): the check above only looks at the first and the
++    // last page. A range with inaccessible pages only in its middle gets no
++    // memory watch on those either.
++    if (!upload_range_unwatched && upload_source_base &&
++        upload_range_page_count > 2 && cvars::ace_gpu_poll_unwatched_ranges) {
++      const uint32_t whole_first_addr = upload_range_first_page
++                                        << page_size_log2();
++      const uint32_t whole_last_addr =
++          (upload_range_first_page + upload_range_page_count - 1)
++          << page_size_log2();
++      upload_range_unwatched =
++          memory().GetPhysicalHeap()->QueryRangeAccess(
++              whole_first_addr, whole_last_addr) ==
++          xe::memory::PageAccess::kNoAccess;
++    }
++
+     while (upload_range_length) {
+       VkBuffer upload_buffer;
+       VkDeviceSize upload_buffer_offset, upload_buffer_size;
+@@ -549,6 +595,9 @@ bool VulkanSharedMemory::UploadRanges(
+     if (!successful) {
+       break;
+     }
++    if (upload_range_unwatched && cvars::ace_gpu_poll_unwatched_ranges) {
++      AceRecordUnwatched(upload_range_first_page, upload_range_page_count);
++    }
+   }
+   if (!upload_regions_.empty()) {
+     assert_true(upload_buffer_previous != VK_NULL_HANDLE);
+@@ -560,6 +609,168 @@ bool VulkanSharedMemory::UploadRanges(
+   return successful;
+ }
+ 
++uint64_t VulkanSharedMemory::AceHashRange(uint32_t page_first,
++                                          uint32_t page_count) {
++  const uint8_t* base = memory().physical_readonly_membase();
++  if (!base) {
++    return 0;
++  }
++  const size_t length = size_t(page_count) << page_size_log2();
++  const auto time_start = std::chrono::steady_clock::now();
++  const uint64_t hash =
++      XXH3_64bits(base + (size_t(page_first) << page_size_log2()), length);
++  ace_stat_hash_micros_ += uint64_t(
++      std::chrono::duration_cast<std::chrono::microseconds>(
++          std::chrono::steady_clock::now() - time_start)
++          .count());
++  ace_stat_hashed_bytes_ += length;
++  return hash;
++}
++
++void VulkanSharedMemory::AceRecordUnwatched(uint32_t page_first,
++                                            uint32_t page_count) {
++  if (!page_count || !memory().physical_readonly_membase()) {
++    return;
++  }
++  const uint32_t page_end = page_first + page_count;
++  // Entries the new range fully covers are superseded by it.
++  for (size_t i = 0; i < ace_unwatched_.size();) {
++    const AceUnwatchedRange& existing = ace_unwatched_[i];
++    if (existing.page_first >= page_first &&
++        existing.page_first + existing.page_count <= page_end) {
++      ace_unwatched_[i] = ace_unwatched_.back();
++      ace_unwatched_.pop_back();
++    } else {
++      ++i;
++    }
++  }
++  AceUnwatchedRange& range = ace_unwatched_.emplace_back();
++  range.page_first = page_first;
++  range.page_count = page_count;
++  range.hash = AceHashRange(page_first, page_count);
++  range.requested_frame = ace_frame_;
++  ace_unwatched_page_min_ = std::min(ace_unwatched_page_min_, page_first);
++  ace_unwatched_page_end_ = std::max(ace_unwatched_page_end_, page_end);
++}
++
++bool VulkanSharedMemory::AceCheckUnwatched(size_t index) {
++  const AceUnwatchedRange range = ace_unwatched_[index];
++  const uint32_t start = range.page_first << page_size_log2();
++  const uint32_t length = range.page_count << page_size_log2();
++  // A range that is no longer entirely valid was (partly) invalidated by
++  // something else. Its still-valid pages would lose their check if it were
++  // simply dropped, so it is invalidated as a whole too.
++  const bool still_valid = IsRangeValid(start, length);
++  if (still_valid &&
++      AceHashRange(range.page_first, range.page_count) == range.hash) {
++    return false;
++  }
++  ace_unwatched_[index] = ace_unwatched_.back();
++  ace_unwatched_.pop_back();
++  if (ace_unwatched_.empty()) {
++    ace_unwatched_page_min_ = UINT32_MAX;
++    ace_unwatched_page_end_ = 0;
++    ace_unwatched_cursor_ = 0;
++  }
++  if (still_valid) {
++    ++ace_stat_changes_;
++    ++ace_changes_logged_;
++    if (ace_changes_logged_ <= 32 || !(ace_changes_logged_ & 0xFFF)) {
++      XELOGW(
++          "Vulkan shared memory: guest memory at range {:08X} length {:08X} "
++          "(pages), uploaded from pages without a memory watch, has changed "
++          "since (#{}); invalidating it",
++          range.page_first, range.page_count, ace_changes_logged_);
++    }
++  }
++  command_processor_.AceUnwatchedMemoryChanged(start, length);
++  return true;
++}
++
++void VulkanSharedMemory::AceBeforeRequestRange(uint32_t start,
++                                               uint32_t length) {
++  if (ace_unwatched_.empty() || !length) {
++    return;
++  }
++  const uint32_t page_first = start >> page_size_log2();
++  const uint32_t page_last = (start + (length - 1)) >> page_size_log2();
++  if (page_last < ace_unwatched_page_min_ ||
++      page_first >= ace_unwatched_page_end_) {
++    return;
++  }
++  for (size_t i = 0; i < ace_unwatched_.size();) {
++    AceUnwatchedRange& range = ace_unwatched_[i];
++    if (range.page_first > page_last ||
++        range.page_first + range.page_count <= page_first ||
++        range.requested_frame == ace_frame_) {
++      ++i;
++      continue;
++    }
++    // Once per frame: the data a frame's draws use is written by the guest
++    // before it issues them.
++    range.requested_frame = ace_frame_;
++    if (!AceCheckUnwatched(i)) {
++      ++i;
++    }
++  }
++}
++
++void VulkanSharedMemory::AceEndFrame() {
++  ++ace_frame_;
++  if (!ace_unwatched_.empty()) {
++    // Ranges no draw asked for in the frame that just ended (texture data is
++    // only requested when the texture is loaded) are checked here, in turn,
++    // within the budget. Ranges that were requested are checked again at
++    // their next request instead.
++    uint64_t budget =
++        uint64_t(cvars::ace_gpu_poll_unwatched_kb_per_frame) << 10;
++    bool any_checked = false;
++    size_t remaining = ace_unwatched_.size();
++    while (remaining-- && !ace_unwatched_.empty()) {
++      if (ace_unwatched_cursor_ >= ace_unwatched_.size()) {
++        ace_unwatched_cursor_ = 0;
++      }
++      const AceUnwatchedRange& range = ace_unwatched_[ace_unwatched_cursor_];
++      if (range.requested_frame + 1 >= ace_frame_) {
++        ++ace_unwatched_cursor_;
++        continue;
++      }
++      const uint64_t range_bytes = uint64_t(range.page_count)
++                                   << page_size_log2();
++      if (range_bytes > budget && any_checked) {
++        // Start with this one next frame.
++        break;
++      }
++      // The first range of a frame is checked even if it alone exceeds the
++      // budget, so no range is skipped forever.
++      budget -= std::min(budget, range_bytes);
++      any_checked = true;
++      if (!AceCheckUnwatched(ace_unwatched_cursor_)) {
++        ++ace_unwatched_cursor_;
++      }
++    }
++  }
++  if (++ace_stat_frames_ >= 600) {
++    if (ace_stat_hashed_bytes_ || !ace_unwatched_.empty()) {
++      uint64_t tracked_bytes = 0;
++      for (const AceUnwatchedRange& range : ace_unwatched_) {
++        tracked_bytes += uint64_t(range.page_count) << page_size_log2();
++      }
++      XELOGI(
++          "Vulkan shared memory: unwatched ranges: {} tracked ({} KB); in the "
++          "last {} frames: {} KB hashed per frame, {} microseconds per frame, "
++          "{} changes found",
++          ace_unwatched_.size(), tracked_bytes >> 10, ace_stat_frames_,
++          (ace_stat_hashed_bytes_ / ace_stat_frames_) >> 10,
++          ace_stat_hash_micros_ / ace_stat_frames_, ace_stat_changes_);
++    }
++    ace_stat_frames_ = 0;
++    ace_stat_hashed_bytes_ = 0;
++    ace_stat_hash_micros_ = 0;
++    ace_stat_changes_ = 0;
++  }
++}
++
+ void VulkanSharedMemory::GetUsageMasks(Usage usage,
+                                        VkPipelineStageFlags& stage_mask,
+                                        VkAccessFlags& access_mask) const {
+diff --git a/src/xenia/gpu/vulkan/vulkan_shared_memory.h b/src/xenia/gpu/vulkan/vulkan_shared_memory.h
+index 7defe21..c7eab8e 100644
+--- a/src/xenia/gpu/vulkan/vulkan_shared_memory.h
++++ b/src/xenia/gpu/vulkan/vulkan_shared_memory.h
+@@ -12,6 +12,8 @@
+ 
+ #include <algorithm>
+ #include <memory>
++#include <cstddef>
++#include <cstdint>
+ #include <utility>
+ #include <vector>
+ 
+@@ -40,6 +42,10 @@ class VulkanSharedMemory : public SharedMemory {
+   void CompletedSubmissionUpdated();
+   void EndSubmission();
+ 
++  // Ace360X (patch 0027): once per guest frame (at swap). Re-checks ranges
++  // uploaded from pages that cannot have a memory watch.
++  void AceEndFrame();
++
+   enum class Usage {
+     // Index buffer, vfetch, compute read, transfer source.
+     kRead,
+@@ -65,6 +71,8 @@ class VulkanSharedMemory : public SharedMemory {
+   bool UploadRanges(const std::pair<uint32_t, uint32_t>* upload_page_ranges,
+                     uint32_t num_ranges) override;
+ 
++  void AceBeforeRequestRange(uint32_t start, uint32_t length) override;
++
+  private:
+   void GetUsageMasks(Usage usage, VkPipelineStageFlags& stage_mask,
+                      VkAccessFlags& access_mask) const;
+@@ -84,6 +92,36 @@ class VulkanSharedMemory : public SharedMemory {
+   std::unique_ptr<ui::vulkan::VulkanUploadBufferPool> upload_buffer_pool_;
+   std::vector<VkBufferCopy> upload_regions_;
+ 
++  // Ace360X (patch 0027): ranges uploaded from pages the guest's page tables
++  // mark inaccessible. Memory::EnablePhysicalMemoryAccessCallbacks arms no
++  // watch on such pages, so a later guest write to them is never reported;
++  // their contents are compared by hash instead. Only touched on the command
++  // processor thread.
++  struct AceUnwatchedRange {
++    uint32_t page_first;
++    uint32_t page_count;
++    uint64_t hash;
++    // Frame in which a RequestRange last touched (and so re-checked) it.
++    uint64_t requested_frame;
++  };
++  std::vector<AceUnwatchedRange> ace_unwatched_;
++  // Conservative bounds of ace_unwatched_ (never shrunk while it's non-empty).
++  uint32_t ace_unwatched_page_min_ = UINT32_MAX;
++  uint32_t ace_unwatched_page_end_ = 0;
++  size_t ace_unwatched_cursor_ = 0;
++  uint64_t ace_frame_ = 1;
++  // Since the last statistics log line.
++  uint64_t ace_stat_frames_ = 0;
++  uint64_t ace_stat_hashed_bytes_ = 0;
++  uint64_t ace_stat_hash_micros_ = 0;
++  uint64_t ace_stat_changes_ = 0;
++  uint64_t ace_changes_logged_ = 0;
++  uint64_t AceHashRange(uint32_t page_first, uint32_t page_count);
++  void AceRecordUnwatched(uint32_t page_first, uint32_t page_count);
++  // Returns true if the range was found changed (or no longer fully valid)
++  // and was removed from ace_unwatched_ and invalidated.
++  bool AceCheckUnwatched(size_t index);
++
+   // Created temporarily, only for downloading.
+   VkBuffer trace_download_buffer_ = VK_NULL_HANDLE;
+   VkDeviceMemory trace_download_buffer_memory_ = VK_NULL_HANDLE;

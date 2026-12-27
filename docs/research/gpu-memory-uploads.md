@@ -81,15 +81,64 @@ three guest views of that page report (0xA0000000 64 KB pages, 0xC0000000 16 MB 
 - accessible in a guest view but not in the parent heap → our bookkeeping disagrees with
   itself (an emulator bug to fix in `memory.cc`).
 
-## Limits (known, not solved here)
+## Limits
 - **No write watch on such pages.** `PhysicalHeap::EnableAccessCallbacks` skips pages whose
-  guest access is none ("real access violations are needed there"). If the game writes new
-  data into a range after it was uploaded, the GPU copy is not refreshed. Static textures are
-  unaffected; data rewritten in place would go stale.
+  guest access is none ("real access violations are needed there"). With 0026 alone, data
+  the game rewrote after its first upload stayed stale; patch 0027 (below) compares
+  instead. What remains: a range is compared once per frame at most, so data rewritten
+  between two draws of one frame is seen a frame late; texture data and cached converted
+  index buffers are refreshed at a swap, so they can be one frame late, and later than that
+  while more than the per-frame budget is waiting (the menu capture's data, treated
+  entirely as unwatched and stale, took between 8 and 20 frames in the replay test).
 - Only the Vulkan shared memory is changed. The D3D12 path (not built for Android) keeps the
   rejection. Other direct readers of guest memory in the GPU code (index buffers in
   `primitive_processor.cc`, the command buffer) never had the check and are unchanged.
 - The trace writer still reads through the normal view before the check, as upstream.
+
+## Device result of patch 0026 and what it exposed (2026-12-27)
+Tester screenshot of 55530825's dojo after updating (the build is not recorded in a
+screenshot; no diagnostics report was sent): both characters are now drawn with their
+textures, where the same scene had black bodies before. The same screenshot shows a new
+defect: a few very large black triangles stretched across the scene, and part of one
+character's clothing missing. Readout in it: 35.6 FPS (1 % low 2.6, ±55.0 ms).
+
+The two captures sent with it are the fixed-moment ones (frame 450: a logo; frame 900: the
+main menu), not the dojo. Both replay correctly on lavapipe.
+
+### Reading of the new defect (not confirmed on the device)
+Stretched triangles are what a mesh looks like when some of its vertices or indices belong
+to other data. That fits the first limit listed below as it stood after 0026: the pages in
+question get no write watch, so once uploaded, the GPU's copy was never refreshed. The
+title's menu assets (black before 0026) lie in the same inaccessible memory as the dojo's;
+a game that reuses that memory for the next scene's meshes leaves the GPU with a mix of
+old and new pages. Before 0026 nothing from there was uploaded at all, so this could not
+show.
+
+## Change (patch 0027): compare what cannot be watched
+- Each upload that includes inaccessible pages (first, last, or — new — any page in
+  between, one `QueryRangeAccess` over the range) is recorded with an XXH3-64 hash of the
+  guest memory it came from.
+- The hash is taken again (a) at the first `RequestRange` touching the range in each
+  frame — vertex and index data are requested by every draw, and the guest writes a
+  frame's data before issuing its draws — and (b) for ranges nothing requested in the last
+  frame (texture data is only requested when a texture is loaded), in turn at every swap,
+  up to `ace_gpu_poll_unwatched_kb_per_frame` (default 2048 KB) per frame.
+- A range whose hash differs, or which is no longer entirely valid, is dropped from the
+  list and invalidated in the shared memory (whose watches tell the texture cache) and in
+  the primitive processor — the calls trace playback uses to report a memory write.
+- Everything runs on the command processor thread. A hash taken while the guest is still
+  writing is simply different again at the next check.
+- Cost is bounded by the budget plus the size of the ranges draws request. It is **not
+  measured on a phone**; the statistics line (every 600 frames) reports KB and
+  microseconds hashed per frame so that it can be.
+- This does not depend on why the pages are inaccessible. If the cause turns out to be our
+  own bookkeeping (third case in "What the warning records"), fixing that restores real
+  watches and makes the comparison idle.
+
+Upstream has a blunter tool for the same class of problem: cvar `clear_memory_page_state`
+("Use for 'Team Ninja' Games to fix missing character models") drops the valid state of
+every page not written by the GPU at the end of every frame, so all vertex and index data
+is uploaded again each frame; it does not make the texture cache reload anything.
 
 ## Tests
 See `docs/PROGRESS.md`, session 2026-12-27, for the replay results on Mesa lavapipe.

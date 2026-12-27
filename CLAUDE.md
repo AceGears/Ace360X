@@ -255,15 +255,20 @@ interface changes in `docs/adr/`, and **no agent marks another's work verified w
 - Tester reports the phone gets hot quickly. Implemented (unverified on device): per-session
   summary in the diagnostics report (duration, FPS, stalls, input delivery, thermal status
   and headroom) to measure this. ADPF hints and the §11 response ladder are not implemented.
-- Implemented (unverified on device): patch 0026 — the GPU shared memory uploads through a
-  read-only view of guest RAM that guest page protection never touches, instead of rejecting
-  ranges whose pages the guest's tables mark inaccessible ("Invalid upload range", 22 ranges
-  rejected every frame in 55530825's dojo). Suspected cause of that title's black surfaces;
-  on Mesa lavapipe a replay with guest memory left unallocated gives a byte-identical image
-  with the patch and no image without it. The per-game "Missing graphics fix" option was
-  removed (the default covers it). `docs/research/gpu-memory-uploads.md`.
+- Patch 0026 — the GPU shared memory uploads through a read-only view of guest RAM that
+  guest page protection never touches, instead of rejecting ranges whose pages the guest's
+  tables mark inaccessible ("Invalid upload range"). Seen on device 2026-12-27 (tester
+  screenshot of 55530825's dojo; build not recorded, no report): the characters that were
+  black are drawn with their textures. The same screenshot shows a new defect, a few huge
+  stretched black triangles. The per-game "Missing graphics fix" option was removed.
+- Implemented (unverified on device): patch 0027 — data uploaded from such pages (no write
+  watch possible) is compared by hash once per frame and re-uploaded when the game has
+  rewritten it; aimed at the stretched triangles (stale vertex/index data), which is a
+  reading of the screenshot, not a confirmed cause. Replay test on lavapipe: stale state
+  stays broken without it and becomes byte-identical to the reference with it. Per-frame
+  cost on a phone not measured. `docs/research/gpu-memory-uploads.md`.
 - Next: a timed session with the summary to quantify heat and stalls, then act on it (persistent
-  shader/pipeline cache check, §11 ladder); device check of patch 0026 on 55530825 (and its log lines saying why those pages are
-  inaccessible); presenter stops
+  shader/pipeline cache check, §11 ladder); device check of patch 0027 on 55530825, with a diagnostics report (why those pages are
+  inaccessible, what the comparison costs); presenter stops
   painting after swapchain recreation; confirm the "ended unexpectedly" banner fix; offer
   patches 0010–0012 and 0021 upstream.

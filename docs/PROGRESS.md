@@ -321,3 +321,42 @@
   which no test here exercises; Kotlin changes were not compiled locally (CI does).
 - Known limit, unchanged by this patch: pages the guest's tables mark inaccessible get no
   write watch, so data rewritten in place after its first upload would go stale.
+
+## Session 2026-12-27 (second) — patch 0026 seen on device; stale data from unwatched pages (patch 0027)
+- Tester screenshot of 55530825's dojo after updating (build not recorded; again no
+  diagnostics report): both characters drawn with their textures — the black bodies are
+  gone. New defect in the same screenshot: a few very large black triangles across the
+  scene and part of one character's clothing missing. Readout: 35.6 FPS (1 % low 2.6,
+  ±55.0 ms). The two captures sent are frame 450 (a logo) and frame 900 (main menu), not
+  the dojo; both replay correctly here.
+- Reading (not confirmed on the device): pages the guest's tables mark inaccessible get no
+  write watch, so after 0026 their data was uploaded once and never refreshed; memory the
+  game reuses for the next scene leaves the GPU with mixed old and new pages. Details:
+  `docs/research/gpu-memory-uploads.md`.
+- Patch 0027: uploads from such pages are recorded with a hash of the guest memory and
+  compared again once per frame (at the first request, or in turn at swap within a
+  2,048 KB budget); a changed range is invalidated as a watch would have done.
+- Checked here (Linux x86-64, Mesa lavapipe, the new menu capture; local-only edits, not in
+  any patch: guest memory left unallocated; the frame replayed several times; for the
+  first two passes the GPU is given zeros and the recorded hash is altered, i.e. "RAM held
+  something else when this was uploaded"; later passes write the captured memory without
+  reporting it, as live play does on unwatched pages):
+
+  | Run | Result |
+  |---|---|
+  | normal replay (reference) | image R |
+  | stale state only (2 passes) | broken image |
+  | stale, then 2 passes, comparison off (`ace_gpu_poll_unwatched_ranges=false`) | still broken (flat colour bands) |
+  | stale, then 1 pass, comparison on, unlimited budget | scene drawn, some textures still stale |
+  | stale, then 2 passes, comparison on, unlimited budget | **byte-identical to R** |
+  | stale, then 8 passes, default budget | not yet identical |
+  | stale, then 20 passes, default budget | **byte-identical to R** |
+
+  Normal replays of the three earlier captures are unchanged (57,819 and 44,576 of 60,433;
+  images byte-identical to before).
+- **Not tested**: anything on the phone — whether the stretched triangles are this, and what
+  the comparison costs per frame there. The dojo scene itself has not been replayed (no
+  capture of it exists). Hashing cost was not measured here either.
+- Still missing from the tester: a diagnostics report from a session with these builds. It
+  holds the page-state lines of patch 0026, the statistics line of 0027 and the heat and
+  stall summary; without it the cause of the inaccessible pages stays unknown.
