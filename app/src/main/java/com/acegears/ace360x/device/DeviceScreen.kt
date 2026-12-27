@@ -31,6 +31,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import com.acegears.ace360x.core.NativeBridge
+import com.acegears.ace360x.diag.ShareDiagnosticsButton
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -79,6 +80,19 @@ fun DeviceScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
     Column(modifier.fillMaxSize()) {
         com.acegears.ace360x.theme.AceTopBar("Device and diagnostics", onBack)
         LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            item {
+                // Same report and button as on the About screen; it is offered here too because
+                // this is where testers look for it (next to the frame capture).
+                InfoCard("Diagnostics report") {
+                    Text(
+                        "Text report of the last play session: what was measured (speed, stalls, " +
+                            "heat), the game's settings and the emulator log. Opens the share " +
+                            "sheet; nothing is sent unless you choose a destination.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    ShareDiagnosticsButton("Share report")
+                }
+            }
             item {
                 InfoCard("Provisional minimum") {
                     checks.forEach { c -> CheckRow(c) }

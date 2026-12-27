@@ -360,3 +360,6 @@
 - Still missing from the tester: a diagnostics report from a session with these builds. It
   holds the page-state lines of patch 0026, the statistics line of 0027 and the heat and
   stall summary; without it the cause of the inaccessible pages stays unknown.
+- The diagnostics report button is now also the first card of Settings → Device and
+  diagnostics (it was only under About; the tester has been sending frame captures from
+  the Device screen instead of reports). Kotlin change, not compiled locally.
