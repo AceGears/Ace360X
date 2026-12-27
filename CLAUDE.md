@@ -248,27 +248,33 @@ interface changes in `docs/adr/`, and **no agent marks another's work verified w
   in menus/fights with stalls of 400–600 ms after loading, 59 FPS in one settled scene;
   input → game 5–35 ms, so the reported input lag is not in our input path). Emulation
   speed % is not measured. No sustained (15/30/60 min) test exists.
-- Implemented (unverified on device): stall attribution (patch 0025: time in guest code
-  translation, shader translation and pipeline creation, placeholder counts) in the session
-  summary; per-game Experimental option "Wait for shaders" to test whether the black
-  surfaces in 55530825 are unreplaced placeholder pipelines.
-- Tester reports the phone gets hot quickly. Implemented (unverified on device): per-session
-  summary in the diagnostics report (duration, FPS, stalls, input delivery, thermal status
-  and headroom) to measure this. ADPF hints and the §11 response ladder are not implemented.
-- Patch 0026 — the GPU shared memory uploads through a read-only view of guest RAM that
-  guest page protection never touches, instead of rejecting ranges whose pages the guest's
-  tables mark inaccessible ("Invalid upload range"). Seen on device 2026-12-27 (tester
-  screenshot of 55530825's dojo; build not recorded, no report): the characters that were
-  black are drawn with their textures. The same screenshot shows a new defect, a few huge
-  stretched black triangles. The per-game "Missing graphics fix" option was removed.
-- Implemented (unverified on device): patch 0027 — data uploaded from such pages (no write
-  watch possible) is compared by hash once per frame and re-uploaded when the game has
-  rewritten it; aimed at the stretched triangles (stale vertex/index data), which is a
-  reading of the screenshot, not a confirmed cause. Replay test on lavapipe: stale state
-  stays broken without it and becomes byte-identical to the reference with it. Per-frame
-  cost on a phone not measured. `docs/research/gpu-memory-uploads.md`.
-- Next: a timed session with the summary to quantify heat and stalls, then act on it (persistent
-  shader/pipeline cache check, §11 ladder); device check of patch 0027 on 55530825, with a diagnostics report (why those pages are
-  inaccessible, what the comparison costs); presenter stops
-  painting after swapchain recreation; confirm the "ended unexpectedly" banner fix; offer
-  patches 0010–0012 and 0021 upstream.
+- Stall attribution (patch 0025: time in guest code translation, shader translation and
+  pipeline creation, stand-in pipeline counts) and the heat figures (thermal status and
+  headroom) in the session summary: working on device, see the 2026-12-27 report below.
+  The per-game Experimental option "Wait for shaders" remains (pauses instead of objects
+  appearing late); the hypothesis it was added to test — black surfaces from stand-in
+  pipelines that are never replaced — is closed: all 329 were replaced in the measured
+  session. The option itself has not been tried on a device.
+- Tester reports the phone gets hot quickly; first measurement: thermal status 2 after
+  89 s. ADPF hints and the §11 response ladder are not implemented.
+- Verified on device (2026-12-27, build 41d93b0, one 95 s session in 55530825's dojo;
+  `compat/evidence/55530825-2026-12-27.txt`): patches 0026 and 0027. Graphics data whose
+  computed mip range runs 1–3 pages past the game's allocation is no longer refused
+  ("Invalid upload range"; it made characters and buildings black), and data uploaded from
+  pages without a write watch is compared by hash each frame and re-uploaded when changed
+  (it caused stretched triangles). Cost of the comparison there: about 0.1 ms per frame.
+  One stage, one camera position. `docs/research/gpu-memory-uploads.md`.
+- Verified on device (same session): the session summary in the diagnostics report works.
+  First numbers in `docs/reports/perf/2026-12-27-session-41d93b0.md`: average 45.3 FPS, 6
+  stalls of 100 ms or longer in 95 s (longest 1.2 s), caused mainly by pipeline creation on
+  the draw thread; thermal status 2 after 89 s. Not a sustained test.
+- Implemented (unverified on device): patch 0028 — upstream's per-title shader and pipeline
+  storage was truncated at every launch on Android (header read after `fopen("a+b")`, which
+  bionic positions at the end), so nothing was reused between sessions; now read from the
+  start, with a marker file that discards the storage once if a load did not complete.
+  Tested here with upstream's storage code under a bionic-like `fopen`. Effect on stalls
+  not measured. `docs/research/perf-measurement.md`.
+- Next: a report from a second launch on a build with patch 0028 (does the storage load, do
+  the stalls shrink); then the driver pipeline cache; heat (§11 ladder, ADPF) with a longer
+  timed session; presenter stops painting after swapchain recreation; confirm the "ended
+  unexpectedly" banner fix; offer patches 0010–0012, 0021 and 0028 upstream.

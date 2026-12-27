@@ -1,6 +1,7 @@
 # GPU uploads from guest memory the guest's own CPU code cannot access
 
-Status: **Implemented (unverified on device)** — patch 0026. Written 2026-12-27.
+Status: patches 0026 and 0027 **seen working on the device in one session** (build 41d93b0,
+2026-12-27; evidence `compat/evidence/55530825-2026-12-27.txt`). Written 2026-12-27.
 
 ## Symptom
 55530825 (Naruto: The Broken Bond) on the tester's phone: characters' bodies, some heads,
@@ -139,6 +140,39 @@ Upstream has a blunter tool for the same class of problem: cvar `clear_memory_pa
 ("Use for 'Team Ninja' Games to fix missing character models") drops the valid state of
 every page not written by the GPU at the end of every frame, so all vertex and index data
 is uploaded again each frame; it does not make the texture cache reload anything.
+
+## Device data, build 41d93b0 (2026-12-27): why the pages are inaccessible
+From `ace360x-diagnostics-20261227-164211.txt`, the 32 page-state lines of patch 0026 and
+the statistics lines of patch 0027 (one session of 95 s in the dojo).
+
+- In **all 32** logged uploads the first page is committed, read/write (state 3, protect
+  0xB = read, write, write-combine), part of a game allocation, and accessible through the
+  0xE0000000 view; the last page is unallocated (state 0, no access in any view).
+- Each range starts inside the allocation, exactly at a power-of-two offset that fits a
+  base texture level (0x2000 … 0x40000), and runs **1 to 3 pages past the allocation's
+  end** (10 distinct shapes, e.g. allocation 0x5D000, range at +0x40000 for 0x20000,
+  0x3000 past the end).
+- So these are mip chains. The size the emulator derives for a texture's mip data
+  (`texture_util::GetGuestTextureLayout`, `mips_total_extent_bytes`, rounded to pages by
+  the upload) is up to three pages larger than what the game allocated for it. The numbers
+  fit the last, packed mip level: e.g. base 0x40000 (512×512 DXT5), levels 0x10000 +
+  0x4000 + 0x4000 + 0x4000, then 0x1000 allocated by the game where the emulator's extent
+  reaches 0x4000. Which of the two is right about the bytes actually used was **not
+  established**; the game's own allocation is the stronger witness.
+- Consequences, in order: (1) upstream rejected the whole upload because of those trailing
+  pages → texture never loaded → black (fixed by 0026). (2) With 0026 the trailing pages
+  were uploaded and marked valid although they belong to nobody; when the game later gave
+  them to another buffer and wrote it, no watch fired and the GPU kept the old bytes for
+  the first pages of the new buffer → a few wrong vertices → stretched triangles (0027).
+  This is the second case of "What the warning records" in a form not listed there: the
+  range is partly allocated.
+- Patch 0027 on the device: 31 ranges tracked (1,852 KB), 1,810–1,852 KB hashed per frame
+  in 102–116 microseconds per frame, one change found and invalidated in the session. The
+  screenshot from that session shows no stretched triangles (one camera position).
+- Not done: a narrower remedy that leaves the trailing unallocated pages invalid instead
+  of comparing them every frame, and a check of the packed-level extent against the
+  console's layout rules. Both would make the comparison unnecessary for this title; at
+  about 0.1 ms per frame it is not urgent.
 
 ## Tests
 See `docs/PROGRESS.md`, session 2026-12-27, for the replay results on Mesa lavapipe.

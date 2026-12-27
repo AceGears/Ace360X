@@ -19,11 +19,11 @@
       "status": "In-game",
       "device": "Samsung SM-S948U1 (Snapdragon SM8850, Adreno 840)",
       "driver": "Qualcomm 07/01/26, Vulkan 1.4.295",
-      "build": "3d216e0",
-      "date": "2026-11-23",
+      "build": "41d93b0",
+      "date": "2026-12-27",
       "tester": "AceGears",
-      "notes": "Menu renders correctly. In the dojo, some surfaces are black (floor, parts of characters); log shows many 'Invalid upload range' errors. Speed and stability not measured.",
-      "evidence": "compat/evidence/55530825-2026-11-23.txt"
+      "notes": "Menu and one dojo fight render correctly with patches 0026/0027 (characters were black on build 3d216e0). One session of 95 s: average 45.3 FPS with 6 stalls of 100 ms or longer (longest 1.2 s), phone reached thermal status 2 after 89 s. Other stages, sound, saving and longer play not checked.",
+      "evidence": "compat/evidence/55530825-2026-12-27.txt"
     }
   ]
 }

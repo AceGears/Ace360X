@@ -1,0 +1,90 @@
+diff --git a/src/xenia/gpu/shader_storage.h b/src/xenia/gpu/shader_storage.h
+index 70c2c91..6320591 100644
+--- a/src/xenia/gpu/shader_storage.h
++++ b/src/xenia/gpu/shader_storage.h
+@@ -240,6 +240,12 @@ class ShaderStorageWriter {
+       return false;
+     }
+ 
++    // Ace360X (patch 0028): where a stream opened for appending starts reading
++    // is implementation-defined. Android's C library starts at the end of the
++    // file, so the header read below found nothing and the whole file was
++    // truncated on every launch. Start at the beginning explicitly.
++    xe::filesystem::Seek(pipeline_storage_file_, 0, SEEK_SET);
++
+     // Read pipeline descriptions.
+     const uint32_t pipeline_storage_version_swapped =
+         xe::byte_swap(pipeline_config.version);
+@@ -315,6 +321,13 @@ class ShaderStorageWriter {
+       return false;
+     }
+ 
++    // Ace360X (patch 0028): reading is done; writes append. The positioning
++    // call also separates input from output, as the C standard requires.
++    xe::filesystem::Seek(pipeline_storage_file_, 0, SEEK_END);
++
++    // Ace360X (patch 0028): see the pipeline storage file above.
++    xe::filesystem::Seek(shader_storage_file_, 0, SEEK_SET);
++
+     // Load shaders from storage.
+     size_t shaders_loaded = 0;
+     ShaderStorageFileHeader shader_header;
+@@ -344,6 +357,8 @@ class ShaderStorageWriter {
+         return false;
+       }
+     }
++    // Ace360X (patch 0028): as for the pipeline storage file above.
++    xe::filesystem::Seek(shader_storage_file_, 0, SEEK_END);
+     XELOGI("Loaded {} shaders from storage", shaders_loaded);
+ 
+     // Collect shader translations needed from pipeline descriptions.
+diff --git a/src/xenia/gpu/vulkan/vulkan_pipeline_cache.cc b/src/xenia/gpu/vulkan/vulkan_pipeline_cache.cc
+index a2fb261..30944ea 100644
+--- a/src/xenia/gpu/vulkan/vulkan_pipeline_cache.cc
++++ b/src/xenia/gpu/vulkan/vulkan_pipeline_cache.cc
+@@ -3460,6 +3460,45 @@ void VulkanPipelineCache::InitializeShaderStorage(
+       std::max(PipelineDescription::kVersion,
+                SpirvShaderTranslator::Modification::kVersion);
+ 
++  // Ace360X (patch 0028): the storage is read back at every launch now, and
++  // everything in it is translated and compiled before the game needs it. If
++  // that ever takes the process down, it would do so at every launch. A
++  // marker file exists from here until loading has completed; finding it at
++  // the start means the previous load did not complete, and the storage is
++  // discarded once instead of being loaded again.
++  const std::filesystem::path ace_loading_marker =
++      GetShaderStorageShareableRoot(cache_root) /
++      fmt::format("{:08X}.ace-loading", title_id);
++  {
++    std::error_code ace_error_code;
++    if (std::filesystem::exists(ace_loading_marker, ace_error_code)) {
++      XELOGW(
++          "Shader storage: the previous launch did not finish loading the "
++          "stored shaders and pipelines of title {:08X}; discarding them",
++          title_id);
++      std::filesystem::remove(GetShaderStorageFilePath(cache_root, title_id),
++                              ace_error_code);
++      std::filesystem::remove(
++          GetShaderStorageShareableRoot(cache_root) /
++              fmt::format("{:08X}{}", title_id, pipeline_config.file_suffix),
++          ace_error_code);
++    }
++    std::filesystem::create_directories(
++        GetShaderStorageShareableRoot(cache_root), ace_error_code);
++    if (FILE* ace_marker_file =
++            xe::filesystem::OpenFile(ace_loading_marker, "wb")) {
++      fclose(ace_marker_file);
++    }
++  }
++  completion_callback = [ace_loading_marker,
++                         orig = std::move(completion_callback)]() {
++    std::error_code ace_error_code;
++    std::filesystem::remove(ace_loading_marker, ace_error_code);
++    if (orig) {
++      orig();
++    }
++  };
++
+   uint32_t storage_index = storage_writer_.storage_index() + 1;
+ 
+   std::vector<PipelineStoredDescription> pipeline_stored_descriptions;

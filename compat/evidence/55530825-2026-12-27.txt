@@ -1,0 +1,22 @@
+55530825 Naruto: The Broken Bond — evidence, 2026-12-27
+Tester: AceGears. Device: Samsung SM-S948U1 (Snapdragon SM8850, Adreno 840), Android 17.
+Driver: Qualcomm, build date 07/01/26. Build: 41d93b0 (from the diagnostics report header).
+
+Sources: tester screenshot of the dojo and diagnostics report
+ace360x-diagnostics-20261227-164211.txt, same session (1 min 35 s).
+
+Observed
+1. Screenshot: both characters drawn with their textures (jumpsuit, vest, faces, hair), the
+   stage floor, walls and windows drawn. No black bodies (as on 2026-11-23) and no
+   stretched black triangles (as in the screenshot taken earlier the same day with patch
+   0026 only). One camera position in one stage; not a survey of the game.
+2. Report: no "Invalid upload range" lines. 32 uploads logged as coming from pages the
+   guest cannot access; in all 32 the first page lies inside a committed read/write
+   allocation and the last page lies 1 to 3 pages past that allocation's end. One range
+   was found changed and re-uploaded by patch 0027.
+3. Report, session summary: 4,278 frames, average 45.3 FPS; 6 stalls of 100 ms or longer,
+   longest frame 1,222 ms; thermal status 2 reached after 89 s. Full table:
+   docs/reports/perf/2026-12-27-session-41d93b0.md
+4. Process exit recorded by Android: EXIT_SELF status 0 (normal quit).
+
+Not checked: any other stage or mode, sound quality, saving, longer play.

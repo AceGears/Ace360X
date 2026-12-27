@@ -363,3 +363,34 @@
 - The diagnostics report button is now also the first card of Settings → Device and
   diagnostics (it was only under About; the tester has been sending frame captures from
   the Device screen instead of reports). Kotlin change, not compiled locally.
+
+## Session 2026-12-27 (third) — first full device report; shader storage never reused on Android (patch 0028)
+- Tester sent a screenshot and, for the first time since the session summary exists, a
+  diagnostics report (build 41d93b0, 95 s in 55530825's dojo), plus the two fixed-moment
+  captures. Screenshot: both characters and the stage drawn correctly, no stretched
+  triangles (one camera position, one stage).
+- Device numbers recorded in `docs/reports/perf/2026-12-27-session-41d93b0.md`: average
+  45.3 FPS, 6 stalls of 100 ms or longer (longest 1,222 ms), thermal status 2 after 89 s;
+  stall seconds are dominated by pipeline creation on the draw thread (485 ms per second
+  against 12 ms code and 34 ms shaders). All 329 stand-in pipelines were replaced, so the
+  stand-in hypothesis for black surfaces is closed.
+- Why the uploads were refused (`docs/research/gpu-memory-uploads.md`, device data): in all
+  32 logged cases the range is a texture's mip chain that runs 1–3 pages past the end of
+  the game's allocation. Patch 0027 costs 102–116 microseconds per frame there and found
+  one change in the session.
+- Compat entry 55530825 updated to build 41d93b0 with new evidence; status stays In-game.
+- Found in the same report and in all eight earlier ones: "Loaded 0 shaders from storage",
+  "Loaded 0 pipeline descriptions". Upstream reads the storage header right after
+  `fopen(..., "a+b")`; bionic starts such a stream at the end of the file, so the header
+  read fails and the storage is truncated at every launch. Patch 0028 seeks explicitly,
+  and adds a marker file so that a load that does not complete is not repeated.
+- Checked here: upstream's `ShaderStorageWriter` run three times over one folder, normally
+  and with `fopen` wrapped to behave like bionic's: descriptions loaded 0 / 0 / 0 before
+  the patch and 0 / 10 / 15 with it under bionic-like `fopen`; 0 / 10 / 15 both ways under
+  glibc. The patched core compiles on Linux x86-64.
+- **Not tested**: the patch on a phone. The load path (stored shaders translated, stored
+  pipelines compiled in the background at launch) has never run on this device, so both
+  its benefit and its behaviour are unknown until a report from a second launch. The
+  marker file's discard path was not exercised by any test. The driver's own pipeline
+  cache is still never saved.
+- Heat: one data point only (status 2 after 89 s). No mitigation written.
